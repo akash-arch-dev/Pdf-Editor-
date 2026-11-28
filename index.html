@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <title>StudyPrint Studio</title>
+    <meta name="description" content="Desktop PDF editing, annotation, Excalidraw-style diagramming, custom study sheets, and smart print imposition workspace for students." />
+    <meta property="og:title" content="StudyPrint Studio" />
+    <meta property="og:description" content="Desktop PDF editing, annotation, Excalidraw-style diagramming, custom study sheets, and smart print imposition workspace for students." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/src/styles/themes.css" />
+    <link rel="stylesheet" href="/src/styles/base.css" />
+    <link rel="stylesheet" href="/src/styles/layout.css" />
+    <link rel="stylesheet" href="/src/styles/components.css" />
+  </head>
+  <body>
+    <div id="app" class="studio-shell">
+      <!-- Top Bar (3-Zone Contract: Brand Wordmark · Document Controls · Primary Export Action) -->
+      <header class="top-bar">
+        <div class="top-bar-brand">
+          <span class="brand-wordmark">StudyPrint Studio</span>
+        </div>
+
+        <nav class="top-bar-nav" aria-label="Workspace modes">
+          <button type="button" class="mode-link is-active" data-workspace="editor">PDF Editor</button>
+          <button type="button" class="mode-link" data-workspace="drawing">Whiteboard</button>
+          <button type="button" class="mode-link" data-workspace="sheets">Custom Sheet</button>
+          <button type="button" class="mode-link" data-workspace="imposition">Smart Print Layout</button>
+          <button type="button" class="mode-link" data-workspace="optimize">Optimize &amp; Print</button>
+        </nav>
+
+        <div class="top-bar-actions">
+          <button type="button" id="btn-mobile-left" class="btn btn-secondary btn-sm mobile-only-btn" aria-label="Toggle Pages Drawer">Pages</button>
+          <button type="button" id="btn-mobile-right" class="btn btn-secondary btn-sm mobile-only-btn" aria-label="Toggle Properties Drawer">Props</button>
+          <button type="button" id="btn-export-pdf" class="btn btn-primary">Export PDF</button>
+        </div>
+      </header>
+
+      <!-- Secondary Contextual Toolbar -->
+      <div id="workspace-toolbar" class="workspace-toolbar" role="toolbar" aria-label="Active workspace tools"></div>
+
+      <!-- Main Three-Pane Desktop Workspace -->
+      <div class="workspace-body">
+        <div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" hidden></div>
+
+        <!-- Left Sidebar: Document & Page Management -->
+        <aside id="left-sidebar" class="sidebar sidebar-left" aria-label="Document and pages">
+          <div class="sidebar-header">
+            <div class="sidebar-tabs" role="tablist">
+              <button type="button" class="sidebar-tab is-active" data-left-tab="pages" role="tab" aria-selected="true">Pages</button>
+              <button type="button" class="sidebar-tab" data-left-tab="projects" role="tab" aria-selected="false">Projects</button>
+              <button type="button" class="sidebar-tab" data-left-tab="info" role="tab" aria-selected="false">Doc Info</button>
+            </div>
+            <button type="button" id="btn-collapse-left" class="icon-btn" title="Toggle left sidebar" aria-label="Toggle left sidebar"></button>
+          </div>
+          <div id="left-sidebar-content" class="sidebar-content"></div>
+        </aside>
+
+        <div id="resizer-left" class="sidebar-resizer" data-resize="left" role="separator" aria-orientation="vertical" title="Drag to resize sidebar"></div>
+
+        <!-- Center Main Viewport -->
+        <main id="main-viewport" class="main-viewport">
+          <div id="view-editor" class="workspace-view is-active"></div>
+          <div id="view-drawing" class="workspace-view"></div>
+          <div id="view-sheets" class="workspace-view"></div>
+          <div id="view-imposition" class="workspace-view"></div>
+          <div id="view-optimize" class="workspace-view"></div>
+        </main>
+
+        <div id="resizer-right" class="sidebar-resizer" data-resize="right" role="separator" aria-orientation="vertical" title="Drag to resize sidebar"></div>
+
+        <!-- Right Sidebar: Context-Sensitive Properties & Tools -->
+        <aside id="right-sidebar" class="sidebar sidebar-right" aria-label="Properties and inspector">
+          <div class="sidebar-header">
+            <span id="right-sidebar-title" class="sidebar-title">Properties</span>
+            <button type="button" id="btn-collapse-right" class="icon-btn" title="Toggle right sidebar" aria-label="Toggle right sidebar"></button>
+          </div>
+          <div id="right-sidebar-content" class="sidebar-content"></div>
+        </aside>
+      </div>
+
+      <!-- Mobile Bottom Navigation (Phones / Narrow Viewports <= 768px only) -->
+      <nav id="mobile-bottom-nav" class="mobile-bottom-nav" aria-label="Mobile workspace modes">
+        <button type="button" class="mobile-nav-btn is-active" data-workspace="editor"><span>Editor</span></button>
+        <button type="button" class="mobile-nav-btn" data-workspace="drawing"><span>Board</span></button>
+        <button type="button" class="mobile-nav-btn" data-workspace="sheets"><span>Sheet</span></button>
+        <button type="button" class="mobile-nav-btn" data-workspace="imposition"><span>Print</span></button>
+        <button type="button" class="mobile-nav-btn" data-workspace="optimize"><span>Optimize</span></button>
+      </nav>
+
+      <!-- Modal & Context Menu Host -->
+      <div id="modal-root" class="modal-root" hidden></div>
+      <div id="context-menu-root" class="context-menu" hidden></div>
+      <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+      <!-- Off-screen File Inputs (avoid display:none which can block file picker in some iframes) -->
+      <input type="file" id="input-open-pdf" class="sr-file-input" accept=".pdf,application/pdf" />
+      <input type="file" id="input-merge-pdf" class="sr-file-input" accept=".pdf,application/pdf" multiple />
+      <input type="file" id="input-insert-image" class="sr-file-input" accept="image/png,image/jpeg,image/webp,image/svg+xml" />
+    </div>
+
+    <script type="module" src="/src/js/app.js"></script>
+  </body>
+</html>

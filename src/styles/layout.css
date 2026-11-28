@@ -1,0 +1,443 @@
+.studio-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+/* Top Bar: Strict 3-zone layout */
+.top-bar {
+  height: 48px;
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 32px;
+  padding: 0 18px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+  z-index: 30;
+}
+
+.top-bar-brand {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.brand-wordmark {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.top-bar-nav {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  overflow-x: auto;
+}
+
+.mode-link {
+  position: relative;
+  padding: 13px 2px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 140ms ease;
+}
+
+.mode-link:hover {
+  color: var(--text-primary);
+}
+
+.mode-link.is-active {
+  color: var(--accent);
+}
+
+.mode-link.is-active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+}
+
+.top-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* Secondary Workspace Toolbar */
+.workspace-toolbar {
+  height: 42px;
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 14px;
+  background: var(--bg-surface-alt);
+  border-bottom: 1px solid var(--border-hairline);
+  overflow-x: auto;
+  z-index: 25;
+}
+
+.toolbar-cluster {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border-hairline);
+  margin: 0 6px;
+  flex-shrink: 0;
+}
+
+.toolbar-status {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Three-Pane Workspace Body */
+.workspace-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  min-height: 0;
+  flex-shrink: 0;
+  overflow: hidden;
+  transition: width 160ms ease;
+}
+
+.sidebar-left {
+  width: 260px;
+  border-right: 1px solid var(--border-hairline);
+}
+
+.sidebar-right {
+  width: 296px;
+  border-left: 1px solid var(--border-hairline);
+}
+
+.sidebar.is-collapsed {
+  width: 38px !important;
+}
+
+.sidebar.is-collapsed .sidebar-tabs,
+.sidebar.is-collapsed .sidebar-title,
+.sidebar.is-collapsed .sidebar-content {
+  display: none;
+}
+
+.sidebar.is-collapsed .sidebar-header {
+  justify-content: center;
+  padding: 8px 4px;
+}
+
+.sidebar-header {
+  height: 38px;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  gap: 6px;
+}
+
+.sidebar-title {
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--bg-surface-alt);
+  padding: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.sidebar-tab {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.sidebar-tab:hover {
+  color: var(--text-primary);
+}
+
+.sidebar-tab.is-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.sidebar-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sidebar-resizer {
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+  z-index: 15;
+}
+
+.sidebar-resizer:hover,
+.sidebar-resizer.is-dragging {
+  background: var(--accent);
+}
+
+/* Main Center Viewport */
+.main-viewport {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.workspace-view {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.workspace-view.is-active {
+  display: flex;
+}
+
+/* Fullscreen Editor Mode */
+.studio-shell.is-fullscreen .top-bar,
+.studio-shell.is-fullscreen .sidebar,
+.studio-shell.is-fullscreen .sidebar-resizer,
+.studio-shell.is-fullscreen .mobile-bottom-nav {
+  display: none !important;
+}
+
+/* Mobile-only UI defaults (strictly hidden on PC) */
+.mobile-only-btn,
+.mobile-drawer-backdrop,
+.mobile-bottom-nav {
+  display: none;
+}
+
+/* Tablet & Android Landscape / Narrow Viewports (<= 1024px) */
+@media (max-width: 1024px) {
+  .top-bar {
+    gap: 12px;
+    padding: 0 12px;
+  }
+
+  .top-bar-nav {
+    gap: 14px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .top-bar-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile-only-btn {
+    display: inline-flex;
+  }
+
+  .sidebar-resizer {
+    display: none;
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    width: min(86vw, 330px) !important;
+    max-width: 340px;
+    z-index: 90;
+    box-shadow: var(--shadow-lg);
+    transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .sidebar.is-collapsed {
+    width: min(86vw, 330px) !important;
+  }
+
+  .sidebar.is-collapsed .sidebar-tabs,
+  .sidebar.is-collapsed .sidebar-title,
+  .sidebar.is-collapsed .sidebar-content {
+    display: flex;
+  }
+
+  .sidebar.is-collapsed .sidebar-header {
+    justify-content: space-between;
+    padding: 0 10px;
+  }
+
+  .sidebar-left {
+    left: 0;
+    transform: translateX(-104%);
+  }
+
+  .sidebar-left.is-mobile-open {
+    transform: translateX(0);
+  }
+
+  .sidebar-right {
+    right: 0;
+    transform: translateX(104%);
+  }
+
+  .sidebar-right.is-mobile-open {
+    transform: translateX(0);
+  }
+
+  .mobile-drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    background: var(--bg-overlay);
+    z-index: 85;
+  }
+
+  .mobile-drawer-backdrop:not([hidden]) {
+    display: block;
+  }
+}
+
+/* Android Phones & Compact Portrait Screens (<= 768px) */
+@media (max-width: 768px) {
+  .top-bar {
+    height: 46px;
+    min-height: 46px;
+    padding: 0 10px;
+    padding-top: env(safe-area-inset-top);
+    gap: 8px;
+  }
+
+  .brand-wordmark {
+    font-size: 14px;
+  }
+
+  .top-bar-nav {
+    display: none;
+  }
+
+  .top-bar-actions {
+    gap: 6px;
+  }
+
+  .top-bar-actions .btn {
+    padding: 5px 9px;
+    font-size: 11.5px;
+  }
+
+  .workspace-toolbar {
+    height: auto;
+    min-height: 44px;
+    padding: 4px 10px;
+    gap: 8px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .workspace-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    align-items: center;
+    height: calc(54px + env(safe-area-inset-bottom));
+    min-height: calc(54px + env(safe-area-inset-bottom));
+    padding-bottom: env(safe-area-inset-bottom);
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border-hairline);
+    z-index: 35;
+    flex-shrink: 0;
+  }
+
+  .mobile-nav-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    height: 100%;
+    min-height: 46px;
+    padding: 4px 2px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .mobile-nav-btn.is-active {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mobile-nav-btn .icon-svg {
+    width: 18px;
+    height: 18px;
+  }
+}
+
+@media (max-width: 540px) {
+  .toolbar-status {
+    display: none;
+  }
+}
