@@ -1,10 +1,12 @@
 import {
   PDFDocument,
+  PDFName,
   StandardFonts,
   rgb,
   degrees,
   pushGraphicsState,
   popGraphicsState,
+  concatTransformationMatrix,
   moveTo,
   lineTo,
   closePath,
@@ -36,13 +38,23 @@ async function dataUrlToUint8(dataUrl) {
   return new Uint8Array(buf);
 }
 
+const docImageCaches = new WeakMap();
+const docFontCaches = new WeakMap();
+
 async function embedImageFromDataUrl(pdfDoc, dataUrl) {
   if (!dataUrl) return null;
-  if (dataUrl.startsWith('data:image/jpeg') || dataUrl.startsWith('data:image/jpg')) {
-    return pdfDoc.embedJpg(await dataUrlToUint8(dataUrl));
+  let cache = docImageCaches.get(pdfDoc);
+  if (!cache) {
+    cache = new Map();
+    docImageCaches.set(pdfDoc, cache);
   }
-  // Convert webp/svg/etc. to PNG via canvas if needed
-  if (!dataUrl.startsWith('data:image/png')) {
+  if (cache.has(dataUrl)) return cache.get(dataUrl);
+
+  let embedded = null;
+  if (dataUrl.startsWith('data:image/jpeg') || dataUrl.startsWith('data:image/jpg')) {
+    embedded = await pdfDoc.embedJpg(await dataUrlToUint8(dataUrl));
+  } else if (!dataUrl.startsWith('data:image/png')) {
+    // Convert webp/svg/etc. to PNG via canvas if needed
     const pngUrl = await new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
@@ -50,14 +62,21 @@ async function embedImageFromDataUrl(pdfDoc, dataUrl) {
         c.width = img.naturalWidth || 400;
         c.height = img.naturalHeight || 300;
         c.getContext('2d').drawImage(img, 0, 0);
-        resolve(c.toDataURL('image/png'));
+        const url = c.toDataURL('image/png');
+        c.width = 0;
+        c.height = 0;
+        resolve(url);
       };
       img.onerror = reject;
       img.src = dataUrl;
     });
-    return pdfDoc.embedPng(await dataUrlToUint8(pngUrl));
+    embedded = await pdfDoc.embedPng(await dataUrlToUint8(pngUrl));
+  } else {
+    embedded = await pdfDoc.embedPng(await dataUrlToUint8(dataUrl));
   }
-  return pdfDoc.embedPng(await dataUrlToUint8(dataUrl));
+
+  if (embedded) cache.set(dataUrl, embedded);
+  return embedded;
 }
 
 async function getFont(pdfDoc, family = 'Helvetica', bold = false, italic = false) {
@@ -78,7 +97,16 @@ async function getFont(pdfDoc, family = 'Helvetica', bold = false, italic = fals
     else if (italic) key = StandardFonts.HelveticaOblique;
     else key = StandardFonts.Helvetica;
   }
-  return pdfDoc.embedFont(key);
+
+  let cache = docFontCaches.get(pdfDoc);
+  if (!cache) {
+    cache = new Map();
+    docFontCaches.set(pdfDoc, cache);
+  }
+  if (cache.has(key)) return cache.get(key);
+  const font = await pdfDoc.embedFont(key);
+  cache.set(key, font);
+  return font;
 }
 
 /**
@@ -511,14 +539,19 @@ async function drawAnnotationsToPdfPage(pdfDoc, page, annotations, dispW, dispH)
   }
 }
 
-/**
- * Build a single-page PDFDocument (or embeddable page) for a PageRecord including its annotations.
- */
-async function buildSinglePagePdf(pageRecord, pageNumber, sourcePdfCache = new Map()) {
-  const tempDoc = await PDFDocument.create();
-  await appendPageRecordToPdf(tempDoc, pageRecord, pageNumber, sourcePdfCache);
-  return tempDoc;
-}
+// Non-rendering page entries that can pull in cross-page link targets, bead rings, thumbnails, or structural bloat
+const NON_RENDERING_PAGE_KEYS = [
+  'Annots',
+  'B',
+  'Thumb',
+  'StructParents',
+  'PieceInfo',
+  'Metadata',
+  'AA',
+  'Trans',
+  'Dur',
+  'VP',
+].map((k) => PDFName.of(k));
 
 async function getLoadedSourcePdf(sourceFileId, sourcePdfCache) {
   if (sourcePdfCache.has(sourceFileId)) return sourcePdfCache.get(sourceFileId);
@@ -529,7 +562,121 @@ async function getLoadedSourcePdf(sourceFileId, sourcePdfCache) {
   return doc;
 }
 
-export async function appendPageRecordToPdf(targetDoc, pageRecord, pageNumber, sourcePdfCache = new Map()) {
+/**
+ * Batch-embed all referenced source PDF pages per sourceFileId in a single embedPages() call.
+ * Using one PDFObjectCopier per source document ensures shared fonts, images, and Form XObjects
+ * are copied only ONCE instead of once per page (preventing multi-GB output bloat on large PDFs).
+ */
+export async function batchEmbedSourcePages(targetDoc, pageRecords, sourcePdfCache = new Map()) {
+  const embeddedMap = new Map(); // `${sourceFileId}:${sourcePageIndex}` -> PDFEmbeddedPage
+  const indicesByFile = new Map(); // sourceFileId -> Set<number>
+
+  for (const rec of pageRecords) {
+    if (!rec || rec.type !== 'pdf' || rec.sourceFileId == null || rec.sourcePageIndex == null) continue;
+    let set = indicesByFile.get(rec.sourceFileId);
+    if (!set) {
+      set = new Set();
+      indicesByFile.set(rec.sourceFileId, set);
+    }
+    set.add(rec.sourcePageIndex);
+  }
+
+  for (const [sourceFileId, indexSet] of indicesByFile.entries()) {
+    const srcDoc = await getLoadedSourcePdf(sourceFileId, sourcePdfCache);
+    if (!srcDoc) continue;
+    const totalSrcPages = srcDoc.getPageCount();
+    const sortedIndices = [...indexSet].filter((idx) => idx >= 0 && idx < totalSrcPages).sort((a, b) => a - b);
+    if (!sortedIndices.length) continue;
+
+    const srcPages = [];
+    for (const idx of sortedIndices) {
+      const sp = srcDoc.getPage(idx);
+      for (const k of NON_RENDERING_PAGE_KEYS) {
+        sp.node.delete(k);
+      }
+      if (!sp.node.Contents()) {
+        const emptyRef = srcDoc.context.register(srcDoc.context.flateStream(new Uint8Array(0)));
+        sp.node.set(PDFName.of('Contents'), emptyRef);
+      }
+      srcPages.push(sp);
+    }
+
+    const embeddedPages = await targetDoc.embedPages(srcPages);
+    sortedIndices.forEach((idx, pos) => {
+      embeddedMap.set(`${sourceFileId}:${idx}`, embeddedPages[pos]);
+    });
+  }
+
+  return embeddedMap;
+}
+
+function drawEmbeddedPdfIntoPageBounds(outPage, embedded, pageRecord, dispW, dispH) {
+  const rot = ((pageRecord.rotation || 0) % 360 + 360) % 360;
+  const srcW = embedded.width;
+  const srcH = embedded.height;
+
+  const targetW = pageRecord.widthPt;
+  const targetH = pageRecord.heightPt;
+  const mode = pageRecord.resizeMode || 'fit';
+
+  let s = 1;
+  let ox = 0;
+  let oy = 0;
+  if (mode === 'fit') {
+    s = Math.min(targetW / srcW, targetH / srcH);
+    ox = (targetW - srcW * s) / 2;
+    oy = (targetH - srcH * s) / 2;
+  } else if (mode === 'margin') {
+    const pad = 28;
+    s = Math.min(Math.max(20, targetW - pad * 2) / srcW, Math.max(20, targetH - pad * 2) / srcH);
+    ox = (targetW - srcW * s) / 2;
+    oy = (targetH - srcH * s) / 2;
+  } else if (mode === 'center') {
+    s = 1;
+    ox = (targetW - srcW) / 2;
+    oy = (targetH - srcH) / 2;
+  } else {
+    s = 1;
+    ox = 0;
+    oy = 0;
+  }
+
+  if (rot === 0) {
+    outPage.drawPage(embedded, { x: ox, y: oy, width: srcW * s, height: srcH * s });
+  } else if (rot === 90) {
+    outPage.drawPage(embedded, {
+      x: oy,
+      y: dispH - ox,
+      width: srcW * s,
+      height: srcH * s,
+      rotate: degrees(-90),
+    });
+  } else if (rot === 180) {
+    outPage.drawPage(embedded, {
+      x: dispW - ox,
+      y: dispH - oy,
+      width: srcW * s,
+      height: srcH * s,
+      rotate: degrees(180),
+    });
+  } else if (rot === 270) {
+    outPage.drawPage(embedded, {
+      x: dispW - oy,
+      y: ox,
+      width: srcW * s,
+      height: srcH * s,
+      rotate: degrees(90),
+    });
+  }
+}
+
+export async function appendPageRecordToPdf(
+  targetDoc,
+  pageRecord,
+  pageNumber,
+  sourcePdfCache = new Map(),
+  preEmbeddedMap = null
+) {
   const rot = ((pageRecord.rotation || 0) % 360 + 360) % 360;
   const dispW = rot === 90 || rot === 270 ? pageRecord.heightPt : pageRecord.widthPt;
   const dispH = rot === 90 || rot === 270 ? pageRecord.widthPt : pageRecord.heightPt;
@@ -547,68 +694,14 @@ export async function appendPageRecordToPdf(targetDoc, pageRecord, pageNumber, s
       outPage.drawImage(img, { x: 0, y: 0, width: dispW, height: dispH });
     }
   } else if (pageRecord.type === 'pdf' && pageRecord.sourceFileId) {
-    const srcDoc = await getLoadedSourcePdf(pageRecord.sourceFileId, sourcePdfCache);
-    if (srcDoc) {
-      const srcPage = srcDoc.getPage(pageRecord.sourcePageIndex);
-      const embedded = await targetDoc.embedPage(srcPage);
-      const srcW = embedded.width;
-      const srcH = embedded.height;
-
-      const targetW = pageRecord.widthPt;
-      const targetH = pageRecord.heightPt;
-      const mode = pageRecord.resizeMode || 'fit';
-
-      let s = 1;
-      let ox = 0;
-      let oy = 0;
-      if (mode === 'fit') {
-        s = Math.min(targetW / srcW, targetH / srcH);
-        ox = (targetW - srcW * s) / 2;
-        oy = (targetH - srcH * s) / 2;
-      } else if (mode === 'margin') {
-        const pad = 28;
-        s = Math.min(Math.max(20, targetW - pad * 2) / srcW, Math.max(20, targetH - pad * 2) / srcH);
-        ox = (targetW - srcW * s) / 2;
-        oy = (targetH - srcH * s) / 2;
-      } else if (mode === 'center') {
-        s = 1;
-        ox = (targetW - srcW) / 2;
-        oy = (targetH - srcH) / 2;
-      } else {
-        s = 1;
-        ox = 0;
-        oy = 0;
-      }
-
-      // Apply placement & rotation cleanly around page center
-      if (rot === 0) {
-        outPage.drawPage(embedded, { x: ox, y: oy, width: srcW * s, height: srcH * s });
-      } else if (rot === 90) {
-        // 90 deg clockwise around center in PDF bottom-up coordinates = -90 deg CCW
-        outPage.drawPage(embedded, {
-          x: oy,
-          y: dispH - ox,
-          width: srcW * s,
-          height: srcH * s,
-          rotate: degrees(-90),
-        });
-      } else if (rot === 180) {
-        outPage.drawPage(embedded, {
-          x: dispW - ox,
-          y: dispH - oy,
-          width: srcW * s,
-          height: srcH * s,
-          rotate: degrees(180),
-        });
-      } else if (rot === 270) {
-        outPage.drawPage(embedded, {
-          x: dispW - oy,
-          y: ox,
-          width: srcW * s,
-          height: srcH * s,
-          rotate: degrees(90),
-        });
-      }
+    const cacheKey = `${pageRecord.sourceFileId}:${pageRecord.sourcePageIndex}`;
+    let embedded = preEmbeddedMap?.get(cacheKey) || null;
+    if (!embedded) {
+      const batch = await batchEmbedSourcePages(targetDoc, [pageRecord], sourcePdfCache);
+      embedded = batch.get(cacheKey) || null;
+    }
+    if (embedded) {
+      drawEmbeddedPdfIntoPageBounds(outPage, embedded, pageRecord, dispW, dispH);
     }
   }
 
@@ -617,14 +710,79 @@ export async function appendPageRecordToPdf(targetDoc, pageRecord, pageNumber, s
 }
 
 /**
+ * Draw any PageRecord (PDF, blank, custom-sheet, drawing-page + annotations) into a target
+ * bottom-left PDF rectangle { x, y, width, height } on outPage while sharing pre-embedded pages.
+ */
+export async function drawPageRecordIntoBox(
+  targetDoc,
+  outPage,
+  pageRecord,
+  pageNumber,
+  { x, y, width, height },
+  sourcePdfCache = new Map(),
+  preEmbeddedMap = null
+) {
+  const rot = ((pageRecord.rotation || 0) % 360 + 360) % 360;
+  const dispW = rot === 90 || rot === 270 ? pageRecord.heightPt : pageRecord.widthPt;
+  const dispH = rot === 90 || rot === 270 ? pageRecord.widthPt : pageRecord.heightPt;
+  const baseEmbedded =
+    pageRecord.type === 'pdf' && pageRecord.sourceFileId != null
+      ? preEmbeddedMap?.get(`${pageRecord.sourceFileId}:${pageRecord.sourcePageIndex}`) || null
+      : null;
+
+  const isDirectPdf =
+    baseEmbedded &&
+    rot === 0 &&
+    (pageRecord.resizeMode || 'fit') === 'fit' &&
+    (!pageRecord.annotations || pageRecord.annotations.length === 0) &&
+    Math.abs(baseEmbedded.width - pageRecord.widthPt) < 0.5 &&
+    Math.abs(baseEmbedded.height - pageRecord.heightPt) < 0.5;
+
+  if (isDirectPdf) {
+    outPage.drawPage(baseEmbedded, { x, y, width, height });
+    return;
+  }
+
+  const sx = width / Math.max(1, dispW);
+  const sy = height / Math.max(1, dispH);
+  outPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(sx, 0, 0, sy, x, y));
+
+  if (pageRecord.type === 'blank') {
+    outPage.drawRectangle({ x: 0, y: 0, width: dispW, height: dispH, color: rgb(1, 1, 1) });
+  } else if (pageRecord.type === 'custom-sheet') {
+    await drawCustomSheetVector(targetDoc, outPage, dispW, dispH, pageRecord.sheetConfig || {}, pageNumber);
+  } else if (pageRecord.type === 'drawing-page' && pageRecord.drawingDataUrl) {
+    outPage.drawRectangle({ x: 0, y: 0, width: dispW, height: dispH, color: rgb(1, 1, 1) });
+    const img = await embedImageFromDataUrl(targetDoc, pageRecord.drawingDataUrl);
+    if (img) {
+      outPage.drawImage(img, { x: 0, y: 0, width: dispW, height: dispH });
+    }
+  } else if (baseEmbedded) {
+    drawEmbeddedPdfIntoPageBounds(outPage, baseEmbedded, pageRecord, dispW, dispH);
+  } else if (pageRecord.type === 'pdf' && pageRecord.sourceFileId != null) {
+    const batch = await batchEmbedSourcePages(targetDoc, [pageRecord], sourcePdfCache);
+    const emb = batch.get(`${pageRecord.sourceFileId}:${pageRecord.sourcePageIndex}`);
+    if (emb) drawEmbeddedPdfIntoPageBounds(outPage, emb, pageRecord, dispW, dispH);
+  }
+
+  await drawAnnotationsToPdfPage(targetDoc, outPage, pageRecord.annotations || [], dispW, dispH);
+  outPage.pushOperators(popGraphicsState());
+}
+
+/**
  * Export full project document (or specific page subset) as a real vector PDF.
  */
-export async function exportDocumentPdf(pages, { stripMetadata = false } = {}) {
+export async function exportDocumentPdf(pages, { stripMetadata = false, onProgress = null } = {}) {
   const outDoc = await PDFDocument.create();
   const sourcePdfCache = new Map();
+  const preEmbeddedMap = await batchEmbedSourcePages(outDoc, pages, sourcePdfCache);
 
   for (let i = 0; i < pages.length; i++) {
-    await appendPageRecordToPdf(outDoc, pages[i], i + 1, sourcePdfCache);
+    await appendPageRecordToPdf(outDoc, pages[i], i + 1, sourcePdfCache, preEmbeddedMap);
+    if (i > 0 && i % 25 === 0) {
+      onProgress?.(i, pages.length);
+      await new Promise((r) => setTimeout(r, 0));
+    }
   }
 
   if (stripMetadata) {
@@ -641,18 +799,40 @@ export async function exportDocumentPdf(pages, { stripMetadata = false } = {}) {
 
 /**
  * Export Smart Print Layout (Imposition) sheets as an exact vector-composed PDF.
- * Preserves source vector content using pdf-lib embedPage + PDF clip paths for crop regions!
+ * Batch-embeds source pages per source file so fonts, images, and XObjects are shared across
+ * all sheets instead of duplicated per item, and transforms annotations inline via PDF CTM.
  */
-export async function exportImpositionPdf(impositionState, pagesById) {
+export async function exportImpositionPdf(impositionState, pagesById, { onProgress = null } = {}) {
   const outDoc = await PDFDocument.create();
   const sourcePdfCache = new Map();
-  const embeddedPageCache = new Map(); // cacheKey -> embeddedPage
   const font = await getFont(outDoc, 'Helvetica', false, false);
+
+  const referencedPages = [];
+  const seenPageIds = new Set();
+  for (const sheet of impositionState.sheets || []) {
+    for (const item of sheet.items || []) {
+      if (!seenPageIds.has(item.sourcePageId)) {
+        seenPageIds.add(item.sourcePageId);
+        const pg = pagesById.get(item.sourcePageId);
+        if (pg) referencedPages.push(pg);
+      }
+    }
+  }
+
+  const preEmbeddedMap = await batchEmbedSourcePages(outDoc, referencedPages, sourcePdfCache);
+
+  // Page index map for custom-sheet page numbering
+  const pageNumberById = new Map();
+  let pNum = 1;
+  for (const pg of pagesById.values()) {
+    pageNumberById.set(pg.id, pNum++);
+  }
 
   const destW = impositionState.widthPt;
   const destH = impositionState.heightPt;
+  const totalSheets = impositionState.sheets.length;
 
-  for (let sIdx = 0; sIdx < impositionState.sheets.length; sIdx++) {
+  for (let sIdx = 0; sIdx < totalSheets; sIdx++) {
     const sheet = impositionState.sheets[sIdx];
     const outPage = outDoc.addPage([destW, destH]);
 
@@ -671,36 +851,15 @@ export async function exportImpositionPdf(impositionState, pagesById) {
       const pageRec = pagesById.get(item.sourcePageId);
       if (!pageRec) continue;
 
-      // Embed source page (if simple unannotated PDF without rotation/resize transform we can embed directly,
-      // otherwise build a clean 1-page vector PDF with annotations & rotation baked in, then embed that!)
-      const cacheKey = `${pageRec.id}_${pageRec.rotation}_${pageRec.widthPt}_${pageRec.heightPt}_${(pageRec.annotations || []).length}`;
-      let embedded = embeddedPageCache.get(cacheKey);
-      if (!embedded) {
-        if (
-          pageRec.type === 'pdf' &&
-          (pageRec.rotation || 0) === 0 &&
-          pageRec.resizeMode === 'fit' &&
-          (!pageRec.annotations || pageRec.annotations.length === 0) &&
-          Math.abs(pageRec.widthPt - pageRec.originalWidthPt) < 0.5 &&
-          Math.abs(pageRec.heightPt - pageRec.originalHeightPt) < 0.5
-        ) {
-          const srcDoc = await getLoadedSourcePdf(pageRec.sourceFileId, sourcePdfCache);
-          if (srcDoc) {
-            embedded = await outDoc.embedPage(srcDoc.getPage(pageRec.sourcePageIndex));
-          }
-        }
-        if (!embedded) {
-          const singleDoc = await buildSinglePagePdf(pageRec, 1, sourcePdfCache);
-          const [copiedPage] = await outDoc.embedPages([singleDoc.getPage(0)]);
-          embedded = copiedPage;
-        }
-        embeddedPageCache.set(cacheKey, embedded);
-      }
+      const pageRot = ((pageRec.rotation || 0) % 360 + 360) % 360;
+      const dispW = pageRot === 90 || pageRot === 270 ? pageRec.heightPt : pageRec.widthPt;
+      const dispH = pageRot === 90 || pageRot === 270 ? pageRec.widthPt : pageRec.heightPt;
+      const baseEmbedded =
+        pageRec.type === 'pdf' && pageRec.sourceFileId != null
+          ? preEmbeddedMap.get(`${pageRec.sourceFileId}:${pageRecordIndex(pageRec)}`) || null
+          : null;
 
       const crop = item.crop || { top: 0, right: 0, bottom: 0, left: 0 };
-      const srcW = embedded.width;
-      const srcH = embedded.height;
-
       const visibleFracW = Math.max(0.02, 1 - (crop.left || 0) - (crop.right || 0));
       const visibleFracH = Math.max(0.02, 1 - (crop.top || 0) - (crop.bottom || 0));
 
@@ -711,7 +870,7 @@ export async function exportImpositionPdf(impositionState, pagesById) {
       const destBoxH = item.heightPt;
       const destBottomY = destH - (destTopY + destBoxH);
 
-      const cropAspect = (srcW * visibleFracW) / Math.max(0.01, srcH * visibleFracH);
+      const cropAspect = (dispW * visibleFracW) / Math.max(0.01, dispH * visibleFracH);
       const boxAspect = destBoxW / Math.max(0.01, destBoxH);
 
       // Compute full embedded page scale so cropped region matches scaling mode inside destBoxW x destBoxH
@@ -720,12 +879,11 @@ export async function exportImpositionPdf(impositionState, pagesById) {
 
       if (item.scalingMode === 'crop-fill') {
         if (cropAspect > boxAspect) {
-          // Fit height, crop sides
           drawFullH = destBoxH / visibleFracH;
-          drawFullW = drawFullH * (srcW / srcH);
+          drawFullW = drawFullH * (dispW / dispH);
         } else {
           drawFullW = destBoxW / visibleFracW;
-          drawFullH = drawFullW * (srcH / srcW);
+          drawFullH = drawFullW * (dispH / dispW);
         }
       } else if (item.scalingMode !== 'stretch') {
         // 'preserve' or 'content-aware': preserve cropped region's true aspect ratio inside dest box
@@ -760,7 +918,6 @@ export async function exportImpositionPdf(impositionState, pagesById) {
       const cx = destX + destBoxW / 2;
       const cy = destBottomY + destBoxH / 2;
 
-      // Clip to item destination rectangle intersected with cropped region (supporting rotation around item center)
       const rad = (-rotDeg * Math.PI) / 180; // PDF CCW vs UI CW
       const cos = Math.cos(rad);
       const sin = Math.sin(rad);
@@ -790,15 +947,54 @@ export async function exportImpositionPdf(impositionState, pagesById) {
         endPath()
       );
 
-      // Rotate fullDrawX, fullDrawBottomY around (cx, cy) so drawPage places it inside rotated clip box
-      const originRot = rotatePt(fullDrawX, fullDrawBottomY);
-      outPage.drawPage(embedded, {
-        x: originRot.x,
-        y: originRot.y,
-        width: drawFullW,
-        height: drawFullH,
-        rotate: degrees(-rotDeg),
-      });
+      const isDirectPdf =
+        baseEmbedded &&
+        pageRot === 0 &&
+        (pageRec.resizeMode || 'fit') === 'fit' &&
+        (!pageRec.annotations || pageRec.annotations.length === 0) &&
+        Math.abs(baseEmbedded.width - pageRec.widthPt) < 0.5 &&
+        Math.abs(baseEmbedded.height - pageRec.heightPt) < 0.5;
+
+      if (isDirectPdf) {
+        const originRot = rotatePt(fullDrawX, fullDrawBottomY);
+        outPage.drawPage(baseEmbedded, {
+          x: originRot.x,
+          y: originRot.y,
+          width: drawFullW,
+          height: drawFullH,
+          rotate: degrees(-rotDeg),
+        });
+      } else {
+        // Map (0..dispW, 0..dispH) directly into placed/rotated rectangle via PDF CTM
+        const sx = drawFullW / Math.max(1, dispW);
+        const sy = drawFullH / Math.max(1, dispH);
+        const e = cx + (fullDrawX - cx) * cos - (fullDrawBottomY - cy) * sin;
+        const f = cy + (fullDrawX - cx) * sin + (fullDrawBottomY - cy) * cos;
+        outPage.pushOperators(concatTransformationMatrix(sx * cos, sx * sin, -sy * sin, sy * cos, e, f));
+
+        if (pageRec.type === 'blank') {
+          outPage.drawRectangle({ x: 0, y: 0, width: dispW, height: dispH, color: rgb(1, 1, 1) });
+        } else if (pageRec.type === 'custom-sheet') {
+          await drawCustomSheetVector(
+            outDoc,
+            outPage,
+            dispW,
+            dispH,
+            pageRec.sheetConfig || {},
+            pageNumberById.get(pageRec.id) || 1
+          );
+        } else if (pageRec.type === 'drawing-page' && pageRec.drawingDataUrl) {
+          outPage.drawRectangle({ x: 0, y: 0, width: dispW, height: dispH, color: rgb(1, 1, 1) });
+          const img = await embedImageFromDataUrl(outDoc, pageRec.drawingDataUrl);
+          if (img) {
+            outPage.drawImage(img, { x: 0, y: 0, width: dispW, height: dispH });
+          }
+        } else if (baseEmbedded) {
+          drawEmbeddedPdfIntoPageBounds(outPage, baseEmbedded, pageRec, dispW, dispH);
+        }
+
+        await drawAnnotationsToPdfPage(outDoc, outPage, pageRec.annotations || [], dispW, dispH);
+      }
 
       outPage.pushOperators(popGraphicsState());
 
@@ -812,7 +1008,7 @@ export async function exportImpositionPdf(impositionState, pagesById) {
     }
 
     if (sheet.showPageNumbers) {
-      const label = `Sheet ${sIdx + 1} / ${impositionState.sheets.length}`;
+      const label = `Sheet ${sIdx + 1} / ${totalSheets}`;
       const tw = font.widthOfTextAtSize(label, 9);
       outPage.drawText(label, {
         x: (destW - tw) / 2,
@@ -822,9 +1018,18 @@ export async function exportImpositionPdf(impositionState, pagesById) {
         color: rgb(0.39, 0.45, 0.55),
       });
     }
+
+    if (sIdx > 0 && sIdx % 15 === 0) {
+      onProgress?.(sIdx, totalSheets);
+      await new Promise((r) => setTimeout(r, 0));
+    }
   }
 
   return outDoc.save({ useObjectStreams: true });
+}
+
+function pageRecordIndex(pageRec) {
+  return pageRec.sourcePageIndex;
 }
 
 export function triggerPdfDownload(bytes, filename = 'studyprint-export.pdf') {

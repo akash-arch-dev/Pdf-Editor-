@@ -613,16 +613,33 @@ class DialogsManager {
       useSystemFonts: true,
     });
     const doc = await task.promise;
+    let closed = false;
+    let renderedUpTo = 0;
+    const BATCH_SIZE = 12;
+
     this.openModal({
       title: `Live Composed Print Preview (${doc.numPages} Sheet${doc.numPages === 1 ? '' : 's'})`,
       wide: true,
+      onClose: () => {
+        closed = true;
+        task.destroy().catch(() => {});
+      },
       buildBody: (body) => {
         const strip = document.createElement('div');
         strip.className = 'preview-strip';
-        body.appendChild(strip);
+        const moreBtn = document.createElement('button');
+        moreBtn.type = 'button';
+        moreBtn.className = 'btn btn-secondary btn-sm';
+        moreBtn.style.alignSelf = 'center';
+        moreBtn.hidden = true;
+        body.append(strip, moreBtn);
 
-        (async () => {
-          for (let i = 1; i <= doc.numPages; i++) {
+        const renderNextBatch = async () => {
+          moreBtn.disabled = true;
+          const start = renderedUpTo + 1;
+          const end = Math.min(doc.numPages, renderedUpTo + BATCH_SIZE);
+          for (let i = start; i <= end; i++) {
+            if (closed) return;
             const page = await doc.getPage(i);
             const vp = page.getViewport({ scale: 0.65 });
             const tile = document.createElement('div');
@@ -638,24 +655,32 @@ class DialogsManager {
             cap.textContent = `Sheet ${i}`;
             tile.append(canvas, cap);
             strip.appendChild(tile);
+            renderedUpTo = i;
           }
-        })();
+          if (!closed && renderedUpTo < doc.numPages) {
+            const rem = doc.numPages - renderedUpTo;
+            moreBtn.hidden = false;
+            moreBtn.disabled = false;
+            moreBtn.textContent = `Load Next ${Math.min(BATCH_SIZE, rem)} Sheets (${rem} remaining)`;
+          } else {
+            moreBtn.hidden = true;
+          }
+        };
+
+        moreBtn.addEventListener('click', renderNextBatch);
+        renderNextBatch();
       },
       buildFooter: (footer) => {
         const close = document.createElement('button');
         close.type = 'button';
         close.className = 'btn btn-secondary';
         close.textContent = 'Close';
-        close.addEventListener('click', () => {
-          task.destroy().catch(() => {});
-          this.closeModal();
-        });
+        close.addEventListener('click', () => this.closeModal());
         const dl = document.createElement('button');
         dl.type = 'button';
         dl.className = 'btn btn-primary';
         dl.textContent = 'Export Composed PDF';
         dl.addEventListener('click', () => {
-          task.destroy().catch(() => {});
           this.closeModal();
           onDownload?.();
         });

@@ -232,7 +232,6 @@ class StudyPrintStudioApp {
       }
       if (this.activeWorkspace === 'imposition') {
         await printLayout.exportComposedPdf();
-        dialogs.toast('Exported composed Smart Print Layout PDF.', 'success');
         return;
       }
       const bytes = await exportDocumentPdf(pages);

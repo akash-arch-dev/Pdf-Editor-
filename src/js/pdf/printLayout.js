@@ -5,6 +5,7 @@ import { projectManager } from '../core/projectManager.js';
 import { attachKonvaPinchZoom, isCoarsePointer } from '../core/touchGestures.js';
 import {
   deepClone,
+  formatBytes,
   formatDim,
   getPresetDimensions,
   PT_PER_MM,
@@ -14,6 +15,7 @@ import {
 } from '../core/units.js';
 import { pdfCache } from './pdfDocument.js';
 import { exportImpositionPdf, triggerPdfDownload } from './pdfExporter.js';
+import { rasterizePdfBytes } from './pdfOptimizer.js';
 import { cropTool } from './cropTool.js';
 import { dialogs } from '../ui/dialogs.js';
 
@@ -882,7 +884,7 @@ class PrintLayoutEngine {
     bus.emit('imposition:changed', st);
   }
 
-  async computeAdvancedOptimizationPlan(rawCfg = null, { detectWhitespace = true } = {}) {
+  async computeAdvancedOptimizationPlan(rawCfg = null, { detectWhitespace = true, onProgress = null } = {}) {
     const st = this.getState();
     const pages = projectManager.getPages();
     if (!st || !pages.length) {
@@ -920,6 +922,10 @@ class PrintLayoutEngine {
             det = await pdfCache.detectContentCrop(pg);
           } catch {
             det = { top: 0, right: 0, bottom: 0, left: 0 };
+          }
+          if (pIdx > 0 && pIdx % 8 === 0) {
+            onProgress?.(pIdx + 1, pages.length);
+            await new Promise((r) => setTimeout(r, 0));
           }
         } else if (pdfCache.contentCropCache) {
           const cacheKey = `${pg.id}_${pg.rotation}_${pg.widthPt}_${pg.heightPt}`;
@@ -1031,8 +1037,9 @@ class PrintLayoutEngine {
 
     let activeSh = createNewSheet();
     let guard = 0;
+    const maxIterations = Math.max(5000, queue.length * 25);
 
-    while (queue.length > 0 && guard < 1000) {
+    while (queue.length > 0 && guard < maxIterations) {
       guard++;
       let colIdx = pickBestColumn(activeSh);
       let curY = activeSh._colY[colIdx];
@@ -1225,11 +1232,11 @@ class PrintLayoutEngine {
     };
   }
 
-  async applyAdvancedOptimization(rawCfg = null) {
+  async applyAdvancedOptimization(rawCfg = null, { onProgress = null } = {}) {
     const st = this.getState();
     if (!st) return null;
     const cfg = rawCfg ? deepClone(rawCfg) : this.getAdvOptConfig();
-    const plan = await this.computeAdvancedOptimizationPlan(cfg, { detectWhitespace: true });
+    const plan = await this.computeAdvancedOptimizationPlan(cfg, { detectWhitespace: true, onProgress });
     if (!plan.sheets.length) {
       dialogs.toast('No pages selected to optimize.', 'info');
       return null;
@@ -1300,9 +1307,13 @@ class PrintLayoutEngine {
       summaryEl.append(left, right);
     };
 
+    let splitHintUpdaters = [];
+
     const renderPageList = () => {
       if (!pageListEl) return;
       pageListEl.replaceChildren();
+      splitHintUpdaters = [];
+      const frag = document.createDocumentFragment();
       pages.forEach((pg, idx) => {
         const pCfg = cfg.perPage[pg.id];
         const dims = this._getPageEffectiveSize(pg);
@@ -1366,6 +1377,7 @@ class PrintLayoutEngine {
               const nextPct = Math.min(100, 100 - pct + ov);
               pctLbl.textContent = ov > 0 ? `% top → +${nextPct}% next` : '% top';
             };
+            splitHintUpdaters.push(updateSplitHint);
 
             const pctInp = document.createElement('input');
             pctInp.type = 'number';
@@ -1423,8 +1435,9 @@ class PrintLayoutEngine {
 
         ctrls.append(ruleSel, inlineWrap);
         row.append(cb, meta, ctrls);
-        pageListEl.appendChild(row);
+        frag.appendChild(row);
       });
+      pageListEl.appendChild(frag);
     };
 
     dialogs.openModal({
@@ -1495,7 +1508,7 @@ class PrintLayoutEngine {
           makeNumField('Min Leftover to Slice (%)', cfg.minSlicePct, 2, 45, 1, (v) => (cfg.minSlicePct = v)),
           makeNumField('Slice Overlap (%)', cfg.sliceOverlapPct, 0, 40, 1, (v) => {
             cfg.sliceOverlapPct = v;
-            renderPageList();
+            splitHintUpdaters.forEach((fn) => fn());
           }),
           colGrp
         );
@@ -1580,14 +1593,22 @@ class PrintLayoutEngine {
         apply.textContent = 'Apply Advanced Optimization';
         apply.addEventListener('click', async () => {
           apply.disabled = true;
-          apply.textContent = 'Optimizing...';
+          cancel.disabled = true;
+          apply.textContent = pages.length > 20 ? `Analyzing 0 / ${pages.length}...` : 'Optimizing...';
           try {
             persistDraft();
+            await this.applyAdvancedOptimization(cfg, {
+              onProgress: (done, total) => {
+                apply.textContent = `Analyzing ${done} / ${total}...`;
+              },
+            });
             dialogs.closeModal();
-            await this.applyAdvancedOptimization(cfg);
           } catch (err) {
             console.error('Advanced optimization failed:', err);
             dialogs.toast(`Optimization error: ${err?.message || 'Unknown error'}`, 'error');
+            apply.disabled = false;
+            cancel.disabled = false;
+            apply.textContent = 'Apply Advanced Optimization';
           }
         });
 
@@ -1953,13 +1974,28 @@ class PrintLayoutEngine {
     });
   }
 
-  async exportComposedPdf() {
+  async exportComposedPdf({ compact = false, dpi = 150, quality = 0.78 } = {}) {
     const st = this.getState();
     if (!st) return;
+    const totalSheets = st.sheets?.length || 0;
+    if (totalSheets >= 20) {
+      dialogs.toast(
+        compact
+          ? `Building compact ${dpi} DPI Smart Print PDF (${totalSheets} sheets)...`
+          : `Exporting Smart Print PDF (${totalSheets} sheets)...`,
+        'info',
+        3500
+      );
+    }
     const pagesById = new Map(projectManager.getPages().map((p) => [p.id, p]));
-    const bytes = await exportImpositionPdf(st, pagesById);
-    const name = `${projectManager.getProject().name}_smart_print.pdf`;
+    let bytes = await exportImpositionPdf(st, pagesById);
+    if (compact) {
+      bytes = await rasterizePdfBytes(bytes, { dpi, quality, colorMode: 'original', stripMetadata: true });
+    }
+    const suffix = compact ? `_smart_print_${dpi}dpi.pdf` : '_smart_print.pdf';
+    const name = `${projectManager.getProject().name}${suffix}`;
     triggerPdfDownload(bytes, name);
+    dialogs.toast(`Exported ${name} (${formatBytes(bytes.byteLength)}).`, 'success', 4000);
     return bytes;
   }
 
@@ -2264,19 +2300,36 @@ class PrintLayoutEngine {
 
   async _getPagePreviewImage(pageRec) {
     const key = `${pageRec.id}_${pageRec.rotation}_${pageRec.widthPt}_${pageRec.heightPt}`;
-    if (this.previewImageCache.has(key)) return this.previewImageCache.get(key);
+    if (this.previewImageCache.has(key)) {
+      const existing = this.previewImageCache.get(key);
+      // Refresh LRU order
+      this.previewImageCache.delete(key);
+      this.previewImageCache.set(key, existing);
+      return existing;
+    }
 
     const canvas = document.createElement('canvas');
-    const disp = this._getPageEffectiveSize(pageRec);
-    const scale = Math.min(2.4, 1080 / Math.max(1, disp.widthPt));
-    await pdfCache.renderPageToCanvas(pageRec, canvas, { scale, dpr: 1.5 });
     const img = new Image();
-    await new Promise((resolve) => {
-      img.onload = resolve;
-      img.onerror = resolve;
-      img.src = canvas.toDataURL('image/png');
-    });
+    try {
+      const disp = this._getPageEffectiveSize(pageRec);
+      const scale = Math.min(1.6, 840 / Math.max(1, disp.widthPt));
+      await pdfCache.renderPageToCanvas(pageRec, canvas, { scale, dpr: 1.25 });
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      await new Promise((resolve) => {
+        img.onload = resolve;
+        img.onerror = resolve;
+        img.src = dataUrl;
+      });
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+
     this.previewImageCache.set(key, img);
+    if (this.previewImageCache.size > 40) {
+      const oldestKey = this.previewImageCache.keys().next().value;
+      if (oldestKey !== undefined) this.previewImageCache.delete(oldestKey);
+    }
     return img;
   }
 

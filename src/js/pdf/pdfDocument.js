@@ -371,48 +371,53 @@ class PDFDocumentCache {
     const analysisScale = Math.min(1.2, 420 / Math.max(1, dispW));
 
     const canvas = document.createElement('canvas');
-    await this.renderPageToCanvas(pageRecord, canvas, { scale: analysisScale, dpr: 1 });
-    const ctx = canvas.getContext('2d');
-    const { width, height } = canvas;
-    const imgData = ctx.getImageData(0, 0, width, height).data;
+    let crop = { top: 0, right: 0, bottom: 0, left: 0 };
+    try {
+      await this.renderPageToCanvas(pageRecord, canvas, { scale: analysisScale, dpr: 1 });
+      const ctx = canvas.getContext('2d');
+      const { width, height } = canvas;
+      const imgData = ctx.getImageData(0, 0, width, height).data;
 
-    let minX = width;
-    let minY = height;
-    let maxX = -1;
-    let maxY = -1;
+      let minX = width;
+      let minY = height;
+      let maxX = -1;
+      let maxY = -1;
 
-    const threshold = 242; // detect non-white ink/content pixels
-    for (let y = 0; y < height; y++) {
-      const rowOffset = y * width * 4;
-      for (let x = 0; x < width; x++) {
-        const idx = rowOffset + x * 4;
-        const r = imgData[idx];
-        const g = imgData[idx + 1];
-        const b = imgData[idx + 2];
-        if (r < threshold || g < threshold || b < threshold) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
+      const threshold = 242; // detect non-white ink/content pixels
+      for (let y = 0; y < height; y++) {
+        const rowOffset = y * width * 4;
+        for (let x = 0; x < width; x++) {
+          const idx = rowOffset + x * 4;
+          const r = imgData[idx];
+          const g = imgData[idx + 1];
+          const b = imgData[idx + 2];
+          if (r < threshold || g < threshold || b < threshold) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
         }
       }
-    }
 
-    let crop = { top: 0, right: 0, bottom: 0, left: 0 };
-    if (maxX > minX && maxY > minY) {
-      const padX = Math.round(width * 0.015);
-      const padY = Math.round(height * 0.015);
-      minX = Math.max(0, minX - padX);
-      minY = Math.max(0, minY - padY);
-      maxX = Math.min(width - 1, maxX + padX);
-      maxY = Math.min(height - 1, maxY + padY);
+      if (maxX > minX && maxY > minY) {
+        const padX = Math.round(width * 0.015);
+        const padY = Math.round(height * 0.015);
+        minX = Math.max(0, minX - padX);
+        minY = Math.max(0, minY - padY);
+        maxX = Math.min(width - 1, maxX + padX);
+        maxY = Math.min(height - 1, maxY + padY);
 
-      crop = {
-        left: Math.min(0.42, Number((minX / width).toFixed(3))),
-        top: Math.min(0.42, Number((minY / height).toFixed(3))),
-        right: Math.min(0.42, Number(((width - 1 - maxX) / width).toFixed(3))),
-        bottom: Math.min(0.42, Number(((height - 1 - maxY) / height).toFixed(3))),
-      };
+        crop = {
+          left: Math.min(0.42, Number((minX / width).toFixed(3))),
+          top: Math.min(0.42, Number((minY / height).toFixed(3))),
+          right: Math.min(0.42, Number(((width - 1 - maxX) / width).toFixed(3))),
+          bottom: Math.min(0.42, Number(((height - 1 - maxY) / height).toFixed(3))),
+        };
+      }
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
 
     this.contentCropCache.set(cacheKey, crop);
@@ -430,19 +435,24 @@ class PDFDocumentCache {
       return false;
     }
     const canvas = document.createElement('canvas');
-    await this.renderPageToCanvas(pageRecord, canvas, { scale: 0.35, dpr: 1 });
-    const ctx = canvas.getContext('2d');
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    let nonWhite = 0;
-    const totalPixels = canvas.width * canvas.height;
-    for (let i = 0; i < data.length; i += 16) {
-      if (data[i] < 245 || data[i + 1] < 245 || data[i + 2] < 245) {
-        nonWhite++;
+    try {
+      await this.renderPageToCanvas(pageRecord, canvas, { scale: 0.35, dpr: 1 });
+      const ctx = canvas.getContext('2d');
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let nonWhite = 0;
+      const totalPixels = canvas.width * canvas.height;
+      for (let i = 0; i < data.length; i += 16) {
+        if (data[i] < 245 || data[i + 1] < 245 || data[i + 2] < 245) {
+          nonWhite++;
+        }
       }
+      const sampledPixels = totalPixels / 4;
+      const hasAnnotations = (pageRecord.annotations || []).length > 0;
+      return !hasAnnotations && nonWhite / Math.max(1, sampledPixels) < 0.002;
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
-    const sampledPixels = totalPixels / 4;
-    const hasAnnotations = (pageRecord.annotations || []).length > 0;
-    return !hasAnnotations && nonWhite / Math.max(1, sampledPixels) < 0.002;
   }
 }
 

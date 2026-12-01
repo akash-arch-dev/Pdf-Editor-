@@ -1,9 +1,15 @@
 import { PDFDocument } from 'pdf-lib';
 import { bus } from '../core/eventBus.js';
 import { projectManager } from '../core/projectManager.js';
-import { formatBytes, getPresetDimensions, PT_PER_MM } from '../core/units.js';
+import { formatBytes, getPresetDimensions, PT_PER_MM, uid } from '../core/units.js';
 import { pdfCache } from './pdfDocument.js';
-import { exportDocumentPdf, exportImpositionPdf, triggerPdfDownload } from './pdfExporter.js';
+import {
+  batchEmbedSourcePages,
+  drawPageRecordIntoBox,
+  exportDocumentPdf,
+  exportImpositionPdf,
+  triggerPdfDownload,
+} from './pdfExporter.js';
 import { pageManager } from './pageManager.js';
 
 const PRESETS = {
@@ -13,6 +19,86 @@ const PRESETS = {
   high: { label: 'High Compression (90 DPI · 52%)', dpi: 90, quality: 0.52 },
   custom: { label: 'Custom DPI & Quality', dpi: 120, quality: 0.65 },
 };
+
+export async function rasterizePdfBytes(
+  pdfBytes,
+  { dpi = 150, quality = 0.78, colorMode = 'original', stripMetadata = true, duplexPadEven = false, onProgress = null } = {}
+) {
+  const tempId = uid('temp_opt');
+  pdfCache.registerFileBytes(tempId, 'optimize.pdf', pdfBytes);
+  const outDoc = await PDFDocument.create();
+  const scale = Math.max(0.5, dpi / 72);
+
+  try {
+    const pdfDoc = await pdfCache.loadPdfJsDoc(tempId);
+    const total = pdfDoc.numPages;
+
+    for (let i = 1; i <= total; i++) {
+      const page = await pdfDoc.getPage(i);
+      const baseVp = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      try {
+        canvas.width = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext('2d', { alpha: false });
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+
+        if (colorMode === 'grayscale' || colorMode === 'bw') {
+          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const d = imgData.data;
+          for (let p = 0; p < d.length; p += 4) {
+            const lum = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+            const val = colorMode === 'bw' ? (lum > 180 ? 255 : 0) : lum;
+            d[p] = d[p + 1] = d[p + 2] = val;
+          }
+          ctx.putImageData(imgData, 0, 0);
+        }
+
+        const jpgDataUrl = canvas.toDataURL('image/jpeg', quality);
+        const jpgBytes = new Uint8Array(await (await fetch(jpgDataUrl)).arrayBuffer());
+        const img = await outDoc.embedJpg(jpgBytes);
+        const outPage = outDoc.addPage([baseVp.width, baseVp.height]);
+        outPage.drawImage(img, { x: 0, y: 0, width: baseVp.width, height: baseVp.height });
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+        try {
+          page.cleanup?.();
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+
+      if (i % 6 === 0) {
+        onProgress?.(i, total);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+  } finally {
+    await pdfCache.releasePdfJsDoc(tempId);
+    pdfCache.fileBytes.delete(tempId);
+  }
+
+  if (duplexPadEven && outDoc.getPageCount() % 2 === 1) {
+    const last = outDoc.getPage(outDoc.getPageCount() - 1);
+    const sz = last.getSize();
+    outDoc.addPage([sz.width, sz.height]);
+  }
+
+  if (stripMetadata) {
+    outDoc.setTitle('');
+    outDoc.setAuthor('');
+    outDoc.setSubject('');
+    outDoc.setKeywords([]);
+    outDoc.setProducer('StudyPrint Studio');
+    outDoc.setCreator('StudyPrint Studio');
+  }
+
+  return outDoc.save({ useObjectStreams: true });
+}
 
 class PDFOptimizerWorkspace {
   constructor() {
@@ -97,16 +183,34 @@ class PDFOptimizerWorkspace {
     const project = projectManager.getProject();
     if (!project) return null;
 
-    if (forPrint && this.settings.printSource === 'imposition') {
+    if (this.settings.printSource === 'imposition') {
       const pagesById = new Map(project.pages.map((p) => [p.id, p]));
       let bytes = await exportImpositionPdf(project.imposition, pagesById);
-      if (this.settings.colorMode !== 'original') {
-        bytes = await this._rasterizeBytesColorOrDpi(bytes, {
+      const needsRaster = this.settings.preset !== 'vector' || this.settings.colorMode !== 'original';
+      if (needsRaster) {
+        bytes = await rasterizePdfBytes(bytes, {
           dpi: this.settings.preset === 'vector' ? 150 : this.settings.dpi,
           quality: this.settings.quality,
           colorMode: this.settings.colorMode,
           stripMetadata: this.settings.stripMetadata,
+          duplexPadEven: forPrint && this.settings.duplexPadEven,
         });
+      } else if ((forPrint && this.settings.duplexPadEven) || this.settings.stripMetadata) {
+        const doc = await PDFDocument.load(bytes);
+        if (forPrint && this.settings.duplexPadEven && doc.getPageCount() % 2 === 1) {
+          const last = doc.getPage(doc.getPageCount() - 1);
+          const sz = last.getSize();
+          doc.addPage([sz.width, sz.height]);
+        }
+        if (this.settings.stripMetadata) {
+          doc.setTitle('');
+          doc.setAuthor('');
+          doc.setSubject('');
+          doc.setKeywords([]);
+          doc.setProducer('StudyPrint Studio');
+          doc.setCreator('StudyPrint Studio');
+        }
+        bytes = await doc.save({ useObjectStreams: true });
       }
       return bytes;
     }
@@ -116,9 +220,11 @@ class PDFOptimizerWorkspace {
 
     if (this.settings.removeBlankPages) {
       const kept = [];
-      for (const pg of pages) {
+      for (let i = 0; i < pages.length; i++) {
+        const pg = pages[i];
         const isBlank = await pdfCache.isPageEffectivelyBlank(pg);
         if (!isBlank) kept.push(pg);
+        if (i > 0 && i % 10 === 0) await new Promise((r) => setTimeout(r, 0));
       }
       pages = kept.length ? kept : pages;
     }
@@ -134,6 +240,8 @@ class PDFOptimizerWorkspace {
     }
 
     const outDoc = await PDFDocument.create();
+    const sourcePdfCache = new Map();
+    const preEmbeddedMap = !needsRaster ? await batchEmbedSourcePages(outDoc, pages, sourcePdfCache) : null;
     const dpi = this.settings.preset === 'vector' ? 160 : this.settings.dpi;
     const renderScale = Math.max(0.5, dpi / 72);
 
@@ -153,78 +261,90 @@ class PDFOptimizerWorkspace {
       }
 
       if (!needsRaster) {
-        // Resize vector page cleanly via embed
-        const tempBytes = await exportDocumentPdf([pg], { stripMetadata: true });
-        const tempDoc = await PDFDocument.load(tempBytes);
-        const [embedded] = await outDoc.embedPages([tempDoc.getPage(0)]);
+        // Resize vector page cleanly via shared batch-embedded page (no duplicate resources!)
         const outPage = outDoc.addPage([targetW, targetH]);
         const marginPt = forPrint ? this.settings.printMarginMm * PT_PER_MM : 0;
         const availW = Math.max(20, targetW - marginPt * 2);
         const availH = Math.max(20, targetH - marginPt * 2);
-        const s = Math.min(availW / embedded.width, availH / embedded.height);
-        outPage.drawPage(embedded, {
-          x: (targetW - embedded.width * s) / 2,
-          y: (targetH - embedded.height * s) / 2,
-          width: embedded.width * s,
-          height: embedded.height * s,
-        });
+        const s = Math.min(availW / dispW, availH / dispH);
+        const boxW = dispW * s;
+        const boxH = dispH * s;
+        await drawPageRecordIntoBox(
+          outDoc,
+          outPage,
+          pg,
+          i + 1,
+          { x: (targetW - boxW) / 2, y: (targetH - boxH) / 2, width: boxW, height: boxH },
+          sourcePdfCache,
+          preEmbeddedMap
+        );
+        if (i > 0 && i % 20 === 0) await new Promise((r) => setTimeout(r, 0));
         continue;
       }
 
       // Render page + annotations onto canvas for downsampling / crop / grayscale / B&W
       const rawCanvas = document.createElement('canvas');
-      await pdfCache.renderPageToCanvas(pg, rawCanvas, { scale: renderScale, dpr: 1 });
-
-      // Apply optional auto-crop margins
-      let sx = 0;
-      let sy = 0;
-      let sw = rawCanvas.width;
-      let sh = rawCanvas.height;
-      if (this.settings.autoCropMargins) {
-        const crop = await pdfCache.detectContentCrop(pg);
-        sx = Math.round(crop.left * rawCanvas.width);
-        sy = Math.round(crop.top * rawCanvas.height);
-        sw = Math.max(10, Math.round((1 - crop.left - crop.right) * rawCanvas.width));
-        sh = Math.max(10, Math.round((1 - crop.top - crop.bottom) * rawCanvas.height));
-      }
-
       const procCanvas = document.createElement('canvas');
-      procCanvas.width = sw;
-      procCanvas.height = sh;
-      const pCtx = procCanvas.getContext('2d', { alpha: false });
-      pCtx.fillStyle = '#ffffff';
-      pCtx.fillRect(0, 0, sw, sh);
-      pCtx.drawImage(rawCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+      try {
+        await pdfCache.renderPageToCanvas(pg, rawCanvas, { scale: renderScale, dpr: 1 });
 
-      // Apply grayscale or high-contrast B&W
-      if (this.settings.colorMode === 'grayscale' || this.settings.colorMode === 'bw') {
-        const imgData = pCtx.getImageData(0, 0, sw, sh);
-        const d = imgData.data;
-        for (let p = 0; p < d.length; p += 4) {
-          const lum = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
-          const val = this.settings.colorMode === 'bw' ? (lum > 180 ? 255 : 0) : lum;
-          d[p] = d[p + 1] = d[p + 2] = val;
+        let sx = 0;
+        let sy = 0;
+        let sw = rawCanvas.width;
+        let sh = rawCanvas.height;
+        if (this.settings.autoCropMargins) {
+          const crop = await pdfCache.detectContentCrop(pg);
+          sx = Math.round(crop.left * rawCanvas.width);
+          sy = Math.round(crop.top * rawCanvas.height);
+          sw = Math.max(10, Math.round((1 - crop.left - crop.right) * rawCanvas.width));
+          sh = Math.max(10, Math.round((1 - crop.top - crop.bottom) * rawCanvas.height));
         }
-        pCtx.putImageData(imgData, 0, 0);
+
+        procCanvas.width = sw;
+        procCanvas.height = sh;
+        const pCtx = procCanvas.getContext('2d', { alpha: false });
+        pCtx.fillStyle = '#ffffff';
+        pCtx.fillRect(0, 0, sw, sh);
+        pCtx.drawImage(rawCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+        if (this.settings.colorMode === 'grayscale' || this.settings.colorMode === 'bw') {
+          const imgData = pCtx.getImageData(0, 0, sw, sh);
+          const d = imgData.data;
+          for (let p = 0; p < d.length; p += 4) {
+            const lum = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+            const val = this.settings.colorMode === 'bw' ? (lum > 180 ? 255 : 0) : lum;
+            d[p] = d[p + 1] = d[p + 2] = val;
+          }
+          pCtx.putImageData(imgData, 0, 0);
+        }
+
+        const jpgDataUrl = procCanvas.toDataURL('image/jpeg', this.settings.quality);
+        const jpgBytes = new Uint8Array(await (await fetch(jpgDataUrl)).arrayBuffer());
+        const jpgImg = await outDoc.embedJpg(jpgBytes);
+
+        const outPage = outDoc.addPage([targetW, targetH]);
+        const marginPt = forPrint ? this.settings.printMarginMm * PT_PER_MM : 0;
+        const availW = Math.max(20, targetW - marginPt * 2);
+        const availH = Math.max(20, targetH - marginPt * 2);
+        const s = Math.min(availW / sw, availH / sh);
+        const drawW = sw * s;
+        const drawH = sh * s;
+        outPage.drawImage(jpgImg, {
+          x: (targetW - drawW) / 2,
+          y: (targetH - drawH) / 2,
+          width: drawW,
+          height: drawH,
+        });
+      } finally {
+        rawCanvas.width = 0;
+        rawCanvas.height = 0;
+        procCanvas.width = 0;
+        procCanvas.height = 0;
       }
 
-      const jpgDataUrl = procCanvas.toDataURL('image/jpeg', this.settings.quality);
-      const jpgBytes = new Uint8Array(await (await fetch(jpgDataUrl)).arrayBuffer());
-      const jpgImg = await outDoc.embedJpg(jpgBytes);
-
-      const outPage = outDoc.addPage([targetW, targetH]);
-      const marginPt = forPrint ? this.settings.printMarginMm * PT_PER_MM : 0;
-      const availW = Math.max(20, targetW - marginPt * 2);
-      const availH = Math.max(20, targetH - marginPt * 2);
-      const s = Math.min(availW / sw, availH / sh);
-      const drawW = sw * s;
-      const drawH = sh * s;
-      outPage.drawImage(jpgImg, {
-        x: (targetW - drawW) / 2,
-        y: (targetH - drawH) / 2,
-        width: drawW,
-        height: drawH,
-      });
+      if (i > 0 && i % 6 === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
     }
 
     if (forPrint && this.settings.duplexPadEven && outDoc.getPageCount() % 2 === 1) {
@@ -242,69 +362,34 @@ class PDFOptimizerWorkspace {
     return outDoc.save({ useObjectStreams: true });
   }
 
-  async _rasterizeBytesColorOrDpi(pdfBytes, { dpi, quality, colorMode, stripMetadata }) {
-    const tempId = 'temp_imp_opt';
-    pdfCache.registerFileBytes(tempId, 'imposition.pdf', pdfBytes);
-    const pdfDoc = await pdfCache.loadPdfJsDoc(tempId);
-    const outDoc = await PDFDocument.create();
-    const scale = Math.max(0.75, dpi / 72);
-
-    for (let i = 1; i <= pdfDoc.numPages; i++) {
-      const page = await pdfDoc.getPage(i);
-      const baseVp = page.getViewport({ scale: 1 });
-      const vp = page.getViewport({ scale });
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(vp.width);
-      canvas.height = Math.round(vp.height);
-      const ctx = canvas.getContext('2d', { alpha: false });
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
-
-      if (colorMode === 'grayscale' || colorMode === 'bw') {
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const d = imgData.data;
-        for (let p = 0; p < d.length; p += 4) {
-          const lum = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
-          const val = colorMode === 'bw' ? (lum > 180 ? 255 : 0) : lum;
-          d[p] = d[p + 1] = d[p + 2] = val;
-        }
-        ctx.putImageData(imgData, 0, 0);
-      }
-
-      const jpgDataUrl = canvas.toDataURL('image/jpeg', quality);
-      const jpgBytes = new Uint8Array(await (await fetch(jpgDataUrl)).arrayBuffer());
-      const img = await outDoc.embedJpg(jpgBytes);
-      const outPage = outDoc.addPage([baseVp.width, baseVp.height]);
-      outPage.drawImage(img, { x: 0, y: 0, width: baseVp.width, height: baseVp.height });
-    }
-
-    if (stripMetadata) outDoc.setProducer('StudyPrint Studio');
-    return outDoc.save({ useObjectStreams: true });
-  }
-
   async analyzeAndPreview() {
     if (this.isProcessing) return;
     this.isProcessing = true;
     this.statusNote = 'Computing exact output size & preview...';
     this.render();
 
+    const tempId = 'opt_preview_doc';
     try {
       const bytes = await this.buildOptimizedPdfBytes({ forPrint: false });
       this.lastAnalyzedBytes = bytes;
       if (bytes) {
         const info = await pdfCache.inspectPdfBytes(bytes, 'preview.pdf');
-        const tempId = 'opt_preview_doc';
         pdfCache.registerFileBytes(tempId, 'preview.pdf', bytes);
         await pdfCache.releasePdfJsDoc(tempId);
         const doc = await pdfCache.loadPdfJsDoc(tempId);
         const p1 = await doc.getPage(1);
         const vp = p1.getViewport({ scale: 0.7 });
         const c = document.createElement('canvas');
-        c.width = vp.width;
-        c.height = vp.height;
-        await p1.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-        this.lastPreviewUrl = c.toDataURL('image/png');
+        try {
+          c.width = vp.width;
+          c.height = vp.height;
+          await p1.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+          this.lastPreviewUrl = c.toDataURL('image/png');
+        } finally {
+          c.width = 0;
+          c.height = 0;
+          p1.cleanup?.();
+        }
 
         const orig = this._getOriginalSizeBytes();
         if (orig > 0 && bytes.byteLength >= orig && this.settings.preset === 'vector') {
@@ -316,6 +401,8 @@ class PDFOptimizerWorkspace {
     } catch (err) {
       this.statusNote = `Optimization error: ${err.message}`;
     } finally {
+      await pdfCache.releasePdfJsDoc(tempId);
+      pdfCache.fileBytes.delete(tempId);
       this.isProcessing = false;
       this.render();
     }

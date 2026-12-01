@@ -1159,7 +1159,16 @@ class PropertiesPanelController {
     expBtn.disabled = !pages.length;
     expBtn.textContent = 'Export Composed Vector PDF';
     expBtn.addEventListener('click', () => printLayout.exportComposedPdf());
-    addSec.appendChild(expBtn);
+
+    const compactExpBtn = document.createElement('button');
+    compactExpBtn.type = 'button';
+    compactExpBtn.className = 'btn btn-secondary btn-sm';
+    compactExpBtn.disabled = !pages.length;
+    compactExpBtn.title = 'Downsamples heavy scanned pages to 150 DPI JPEG for smallest print file size';
+    compactExpBtn.textContent = 'Export Compact PDF (150 DPI)';
+    compactExpBtn.addEventListener('click', () => printLayout.exportComposedPdf({ compact: true, dpi: 150, quality: 0.78 }));
+
+    addSec.append(expBtn, compactExpBtn);
 
     if (st.sheets.length > 1) {
       const delSheet = document.createElement('button');
